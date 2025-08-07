@@ -1,0 +1,272 @@
+#!/usr/bin/env node
+
+const axios = require('axios');
+const fs = require('fs');
+const path = require('path');
+
+// Configuration
+const API_BASE = process.env.PAICDE_API_BASE || 'http://localhost:3002';
+const AGENT_API = `${API_BASE}/api/agents`;
+
+// Colors for terminal output
+const colors = {
+  reset: '\x1b[0m',
+  bright: '\x1b[1m',
+  red: '\x1b[31m',
+  green: '\x1b[32m',
+  yellow: '\x1b[33m',
+  blue: '\x1b[34m',
+  magenta: '\x1b[35m',
+  cyan: '\x1b[36m',
+};
+
+function log(message, color = colors.reset) {
+  console.log(`${color}${message}${colors.reset}`);
+}
+
+function error(message) {
+  log(`❌ ERROR: ${message}`, colors.red);
+}
+
+function success(message) {
+  log(`✅ ${message}`, colors.green);
+}
+
+function info(message) {
+  log(`ℹ️  ${message}`, colors.blue);
+}
+
+function warning(message) {
+  log(`⚠️  ${message}`, colors.yellow);
+}
+
+async function callAgentAPI(action, params = {}) {
+  try {
+    const response = await axios.post(AGENT_API, {
+      action,
+      ...params
+    });
+    return response.data;
+  } catch (err) {
+    if (err.response) {
+      throw new Error(`API Error: ${err.response.status} - ${err.response.data?.error || err.response.statusText}`);
+    } else {
+      throw new Error(`Network Error: ${err.message}`);
+    }
+  }
+}
+
+async function getStatus() {
+  try {
+    const result = await callAgentAPI('get_status');
+    if (result.success) {
+      const status = result.status;
+      
+      log('\n🤖 PAICDE Agent Pool Status', colors.cyan);
+      log('━'.repeat(50), colors.cyan);
+      log(`Total Agents: ${colors.bright}${status.totalAgents}${colors.reset}`);
+      log(`Active Tasks: ${colors.bright}${status.activeTasks}${colors.reset}`);
+      log(`Max Concurrent: ${colors.bright}${status.maxConcurrent}${colors.reset}`);
+      log(`Completed Tasks: ${colors.bright}${status.completedTasks}${colors.reset}`);
+      
+      if (status.activeTaskDetails.length > 0) {
+        log('\n📋 Active Tasks:', colors.yellow);
+        status.activeTaskDetails.forEach(task => {
+          log(`  • ${task.taskId} (${task.agentId}) - ${Math.round(task.runningTimeMs / 1000)}s`);
+        });
+      }
+      log('');
+    } else {
+      error(result.error || 'Unknown error');
+    }
+  } catch (err) {
+    error(err.message);
+  }
+}
+
+async function executeTask(type, prompt, options = {}) {
+  try {
+    info(`Executing ${type} task...`);
+    
+    const result = await callAgentAPI('execute_task', {
+      type,
+      prompt,
+      systemPrompt: options.system,
+      timeoutMs: options.timeout ? parseInt(options.timeout) * 1000 : 30000,
+      priority: options.priority || 'medium'
+    });
+    
+    if (result.success) {
+      const { task, result: taskResult } = result;
+      
+      success(`Task completed by ${taskResult.agentId} in ${taskResult.executionTimeMs}ms`);
+      log('\n📄 Result:', colors.bright);
+      log('━'.repeat(50), colors.cyan);
+      log(taskResult.result);
+      log('━'.repeat(50), colors.cyan);
+      
+      if (taskResult.tokensUsed) {
+        log(`Tokens used: ${taskResult.tokensUsed}`, colors.yellow);
+      }
+    } else {
+      error(result.error || 'Task failed');
+    }
+  } catch (err) {
+    error(err.message);
+  }
+}
+
+async function executeBatch(tasksFile) {
+  try {
+    if (!fs.existsSync(tasksFile)) {
+      error(`Tasks file not found: ${tasksFile}`);
+      return;
+    }
+    
+    const tasksData = JSON.parse(fs.readFileSync(tasksFile, 'utf8'));
+    if (!Array.isArray(tasksData)) {
+      error('Tasks file must contain an array of task objects');
+      return;
+    }
+    
+    info(`Executing batch of ${tasksData.length} tasks...`);
+    
+    const result = await callAgentAPI('execute_batch', { tasks: tasksData });
+    
+    if (result.success) {
+      const { results } = result;
+      
+      success(`Batch completed! ${results.filter(r => r.success).length}/${results.length} tasks successful`);
+      
+      results.forEach((taskResult, index) => {
+        const status = taskResult.success ? '✅' : '❌';
+        log(`${status} Task ${index + 1} (${taskResult.agentId}): ${taskResult.executionTimeMs}ms`);
+        if (!taskResult.success) {
+          log(`   Error: ${taskResult.error}`, colors.red);
+        }
+      });
+    } else {
+      error(result.error || 'Batch execution failed');
+    }
+  } catch (err) {
+    error(err.message);
+  }
+}
+
+async function clearResults() {
+  try {
+    const result = await callAgentAPI('clear_results');
+    if (result.success) {
+      success('Completed task results cleared');
+    } else {
+      error(result.error || 'Failed to clear results');
+    }
+  } catch (err) {
+    error(err.message);
+  }
+}
+
+function showHelp() {
+  log('\n🚀 PAICDE Agent CLI Tool', colors.cyan);
+  log('━'.repeat(50), colors.cyan);
+  log('Usage: paicde-agent <command> [options]');
+  log('');
+  log('Commands:', colors.bright);
+  log('  status                    Show agent pool status');
+  log('  task <type> "<prompt>"    Execute a single task');
+  log('  batch <file.json>         Execute batch of tasks from JSON file');
+  log('  clear                     Clear completed task results');
+  log('  help                      Show this help message');
+  log('');
+  log('Task Types:', colors.bright);
+  log('  code_analysis    Analyze code and provide insights');
+  log('  file_modification    Modify or create files');
+  log('  research         Research topics or technologies');
+  log('  testing          Generate or run tests');
+  log('  documentation    Create documentation');
+  log('  custom           General purpose tasks');
+  log('');
+  log('Task Options:', colors.bright);
+  log('  --system "<prompt>"      System prompt for the agent');
+  log('  --timeout <seconds>      Task timeout (default: 30)');
+  log('  --priority <low|med|high> Task priority (default: medium)');
+  log('');
+  log('Examples:', colors.bright);
+  log('  paicde-agent status');
+  log('  paicde-agent task code_analysis "Review this function for bugs"');
+  log('  paicde-agent task research "Latest trends in AI development" --timeout 60');
+  log('  paicde-agent batch tasks.json');
+  log('');
+}
+
+// Parse command line arguments
+async function main() {
+  const args = process.argv.slice(2);
+  
+  if (args.length === 0) {
+    showHelp();
+    return;
+  }
+  
+  const command = args[0];
+  
+  switch (command) {
+    case 'status':
+      await getStatus();
+      break;
+      
+    case 'task': {
+      if (args.length < 3) {
+        error('Task command requires type and prompt');
+        log('Usage: paicde-agent task <type> "<prompt>" [options]');
+        return;
+      }
+      
+      const type = args[1];
+      const prompt = args[2];
+      
+      // Parse options
+      const options = {};
+      for (let i = 3; i < args.length; i += 2) {
+        const flag = args[i];
+        const value = args[i + 1];
+        
+        if (flag === '--system') options.system = value;
+        else if (flag === '--timeout') options.timeout = value;
+        else if (flag === '--priority') options.priority = value;
+      }
+      
+      await executeTask(type, prompt, options);
+      break;
+    }
+      
+    case 'batch': {
+      if (args.length < 2) {
+        error('Batch command requires a tasks file');
+        log('Usage: paicde-agent batch <file.json>');
+        return;
+      }
+      
+      await executeBatch(args[1]);
+      break;
+    }
+      
+    case 'clear':
+      await clearResults();
+      break;
+      
+    case 'help':
+      showHelp();
+      break;
+      
+    default:
+      error(`Unknown command: ${command}`);
+      showHelp();
+  }
+}
+
+// Run the CLI
+main().catch(err => {
+  error(err.message);
+  process.exit(1);
+});
